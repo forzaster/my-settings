@@ -11,6 +11,18 @@ Why a hook instead of only ``permissions.deny``:
   * ``deny`` only guards the ``Read`` tool, so ``cat .env`` via Bash slips
     through. This hook inspects Bash commands as well.
 
+Bash coverage and its limits:
+  * Directory-style secrets (``.ssh/``, ``.aws/`` ...) are matched anywhere in
+    the command line, so ``cat ~/.ssh/id_rsa`` is blocked.
+  * File-name secrets are matched against each shell token *and* against
+    substrings pulled out of quotes, so inline interpreter code such as
+    ``python -c "print(open('.env').read())"`` or ``uv run -c "..."`` is
+    blocked too.
+  * A hook only sees the command STRING, so it cannot know that
+    ``uv run leak.py`` or ``python script.py`` will read a secret at runtime
+    when the filename lives inside the script rather than on the command line.
+    That residual risk is covered by OS permissions and sandboxing, not here.
+
 Exit protocol (see the Claude Code hooks docs):
   * exit 0 with no output  -> allow, fall through to the normal permission flow
   * JSON on stdout with ``permissionDecision: "deny"`` -> block the tool call
@@ -22,16 +34,25 @@ bricks the session. It is a safety net, not the only line of defence.
 import json
 import os
 import re
+import shlex
 import sys
 
-# Filename / path fragments that must never be read, edited or written.
-# Matched case-insensitively against the full path and against each path
-# component's basename.
-SENSITIVE_PATTERNS = [
-    r"(^|/)\.env$",                 # .env
-    r"(^|/)\.env\.[^/]+$",          # .env.local, .env.production, ...
-    r"\.pem$",                       # certificates / private keys
-    r"\.key$",                       # private keys
+# Directory-style secrets: match anywhere in a path or command line. These have
+# no end anchor, so ``/.ssh/`` matches even in the middle of ``cat ~/.ssh/id``.
+DIR_PATTERNS = [
+    r"(^|/)\.ssh/",                  # anything under an .ssh directory
+    r"(^|/)\.aws/",                  # AWS credentials / config
+    r"(^|/)\.gnupg/",
+    r"(^|/)secrets?/",               # secret/ or secrets/ directories
+]
+
+# File-name secrets: match a whole filename (end-anchored). For file tools the
+# tool's path is tested directly; for Bash each token/quoted substring is tested.
+FILE_PATTERNS = [
+    r"(^|/)\.env$",                  # .env
+    r"(^|/)\.env\.[^/]+$",           # .env.local, .env.production, ...
+    r"\.pem$",                        # certificates / private keys
+    r"\.key$",                        # private keys
     r"\.p12$",
     r"\.pfx$",
     r"\.keystore$",
@@ -39,10 +60,6 @@ SENSITIVE_PATTERNS = [
     r"(^|/)id_dsa$",
     r"(^|/)id_ecdsa$",
     r"(^|/)id_ed25519$",
-    r"(^|/)\.ssh/",                  # anything under an .ssh directory
-    r"(^|/)\.aws/",                  # AWS credentials / config
-    r"(^|/)\.gnupg/",
-    r"(^|/)secrets?/",               # secret/ or secrets/ directories
     r"(^|/)\.credentials\.json$",    # ~/.claude/.credentials.json
     r"(^|/)\.claude\.json$",         # ~/.claude.json
     r"(^|/)\.netrc$",
@@ -52,18 +69,58 @@ SENSITIVE_PATTERNS = [
     r"(^|/)credentials$",            # e.g. ~/.aws/credentials, gcloud creds
 ]
 
-COMPILED = [re.compile(p, re.IGNORECASE) for p in SENSITIVE_PATTERNS]
+COMPILED_DIR = [re.compile(p, re.IGNORECASE) for p in DIR_PATTERNS]
+COMPILED_FILE = [re.compile(p, re.IGNORECASE) for p in FILE_PATTERNS]
+COMPILED_ALL = COMPILED_DIR + COMPILED_FILE
 
 # Tools whose file argument should be checked.
 FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead"}
 
 
-def is_sensitive(text: str) -> bool:
-    """Return True if any sensitive pattern matches the given path/command."""
-    if not text:
+def _candidates(text: str):
+    """The raw text plus its ~-expanded form, so ``~/.env`` is checked too."""
+    return (text, os.path.expanduser(text))
+
+
+def path_is_sensitive(path: str) -> bool:
+    """True if a file path (from a file tool) points at a sensitive file."""
+    if not path:
         return False
-    candidates = [text, os.path.expanduser(text)]
-    return any(rx.search(c) for c in candidates for rx in COMPILED)
+    return any(rx.search(c) for c in _candidates(path) for rx in COMPILED_ALL)
+
+
+def _bash_tokens(command: str):
+    """Break a shell command into candidate file tokens.
+
+    Beyond plain shell splitting, this also harvests substrings wrapped in
+    single or double quotes so that a filename embedded in inline interpreter
+    code (``python -c "open('.env')"``) is exposed as its own token.
+    """
+    tokens = []
+    try:
+        tokens.extend(shlex.split(command))
+    except ValueError:
+        tokens.extend(command.split())
+    # Extract each quote style separately so nested quotes (double wrapping
+    # single, or vice versa) still yield the inner filename.
+    tokens.extend(re.findall(r"'([^']*)'", command))
+    tokens.extend(re.findall(r'"([^"]*)"', command))
+    return tokens
+
+
+def command_is_sensitive(command: str) -> bool:
+    """True if a Bash command reads/writes a sensitive path."""
+    if not command:
+        return False
+    # Directory-style secrets can appear anywhere on the command line.
+    for rx in COMPILED_DIR:
+        if any(rx.search(c) for c in _candidates(command)):
+            return True
+    # File-name secrets: test each token (and quoted substring) precisely.
+    for token in _bash_tokens(command):
+        if any(rx.search(c) for c in _candidates(token) for rx in COMPILED_FILE):
+            return True
+    return False
 
 
 def extract_file_path(tool_input: dict) -> str:
@@ -100,7 +157,7 @@ def main() -> None:
 
     if tool_name in FILE_TOOLS:
         target = extract_file_path(tool_input)
-        if is_sensitive(target):
+        if path_is_sensitive(target):
             deny(
                 f"Blocked by protect_sensitive_files hook: '{target}' looks like "
                 "a sensitive file (secret, key, or credential). Reading or "
@@ -109,7 +166,7 @@ def main() -> None:
 
     elif tool_name == "Bash":
         command = tool_input.get("command", "")
-        if is_sensitive(command):
+        if command_is_sensitive(command):
             deny(
                 "Blocked by protect_sensitive_files hook: the command references a "
                 "sensitive path (secret, key, or credential). Refusing to run it "

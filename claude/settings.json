@@ -19,7 +19,16 @@
       "Read(**/.credentials.json)",
       "Read(**/.claude.json)",
       "Read(**/.netrc)",
-      "Read(**/.git-credentials)"
+      "Read(**/.git-credentials)",
+
+      "Read(~/.env)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.gnupg/**)",
+      "Read(~/.netrc)",
+      "Read(~/.git-credentials)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.claude.json)"
     ]
   },
   "hooks": {

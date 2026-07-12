@@ -74,6 +74,29 @@ echo '{"tool_name":"Read","tool_input":{"file_path":"/home/me/notes.md"}}' \
 # -> prints nothing, exit 0 (allowed)
 ```
 
+## Home directory and the `~` question
+
+`permissions.deny` globs are evaluated relative to the project directory, so
+`**/.ssh/**` is not a dependable way to cover an absolute home path like
+`~/.ssh/id_rsa`. Two things close that gap:
+
+- The **hook** expands `~` and matches secret path fragments at any depth, so
+  home-directory files (`~/.ssh/…`, `~/.aws/…`, `~/.env`) are blocked
+  regardless of glob semantics. This is the layer to trust.
+- `settings.json` also carries explicit `~/`-anchored deny rules
+  (`Read(~/.ssh/**)`, `Read(~/.aws/**)`, …) as a backstop.
+
+## What the hook cannot do
+
+A hook only sees the tool payload — for Bash, the command *string*. It cannot
+inspect what a program does at runtime:
+
+- Blocked: `cat ~/.env`, `python -c "print(open('.env').read())"` — the secret
+  path appears on the command line (inline references in quotes are covered).
+- **Not** blocked: `uv run leak.py` or `python script.py` where the filename
+  lives inside the script. No command-line hook can see that. Rely on OS
+  permissions and sandboxing for untrusted code.
+
 ## Caveats
 
 - The hook and deny rules are pattern-based. They cover common secret files
