@@ -22,7 +22,7 @@ depth** — layered so that if one layer fails, another still holds.
 | # | Layer | File | Notes |
 |---|-------|------|-------|
 | 1 | OS permissions | `setup.sh` | `chmod 700 ~/.claude`, `600` on credential files. The one control that does not depend on Claude Code behaving correctly. |
-| 2 | PreToolUse hook | `hooks/protect_sensitive_files.py` | Inspects every Read/Edit/Write **and Bash** call and denies access to sensitive paths. The only layer that also catches `cat .env`. |
+| 2 | PreToolUse hook | `hooks/protect_sensitive_files.py` | Inspects every Read/Edit/Write **and Bash** call, denies access to sensitive paths, and guards the exit too (denies secret/env dumps, asks before outbound uploads). The only layer that also catches `cat .env`. |
 | 3 | `permissions.deny` | `settings.json` | Declarative deny rules. Useful but only guards the `Read` tool, and has had bugs — treat as a backstop, not the primary defence. |
 | 4 | Prompt rules | `security-guidelines.md` | A "never do this" list for `~/.claude/CLAUDE.md`. Advisory, but sets expectations every session. |
 | 5 | `.gitignore` | `gitignore.sample` | Keeps credentials and state out of a dotfiles repo. |
@@ -85,6 +85,21 @@ echo '{"tool_name":"Read","tool_input":{"file_path":"/home/me/notes.md"}}' \
   regardless of glob semantics. This is the layer to trust.
 - `settings.json` also carries explicit `~/`-anchored deny rules
   (`Read(~/.ssh/**)`, `Read(~/.aws/**)`, …) as a backstop.
+
+## Outbound guard (the "exit")
+
+Blocking reads is only half the job — a secret that has been read can still be
+sent out. The hook also inspects Bash commands for data leaving the machine:
+
+- **Denied** — outright secret dumps: `env` / `printenv` (whole-environment
+  dumps), `export -p`, and `echo $API_KEY` / `printf "%s" "$TOKEN"`.
+- **Asked** — commands that can upload data, so a human confirms first:
+  `curl --data` / `-F` / `-T` / `-X POST`, `wget --post-file`, `nc`,
+  `scp`/`sftp`, and `rsync` to a remote host.
+
+Everyday commands are intentionally left alone: `curl URL` GETs and `-o`
+downloads, `wget file`, `env FOO=bar cmd`, `/usr/bin/env python`, `echo $HOME`,
+`printenv PATH`, and local `rsync` all pass without a prompt.
 
 ## What the hook cannot do
 
