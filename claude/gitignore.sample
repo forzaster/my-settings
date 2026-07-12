@@ -1,0 +1,31 @@
+# Recommended .gitignore for a version-controlled ~/.claude directory.
+# Copy the relevant lines into the .gitignore of your dotfiles repository.
+#
+# Rule of thumb: commit configuration and reusable assets, never commit
+# state, history, or credentials.
+
+# --- Never commit: credentials and per-machine state ---
+.credentials.json
+.claude.json
+settings.local.json
+history.jsonl
+projects/
+todos/
+shell-snapshots/
+statsig/
+
+# --- Also ignore common secret files, in case they land here by mistake ---
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# --- Safe to commit (kept for reference, not ignored) ---
+# settings.json
+# CLAUDE.md
+# commands/
+# agents/
+# skills/
+# hooks/
