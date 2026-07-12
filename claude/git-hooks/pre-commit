@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Git pre-commit hook: block commits that introduce secrets.
+
+A small, dependency-free secret scanner. It inspects the *staged* diff (only the
+lines being added) plus the names of files being added, and aborts the commit
+when it finds a likely secret or a sensitive file.
+
+Design choice: it favours high-signal provider token formats to keep false
+positives low. This is a first line of defence, not a guarantee -- it will miss
+custom, split, or obfuscated secrets. Pair it with a server-side check (e.g.
+GitHub push protection) for real enforcement.
+
+Enable it for a repository (see claude/README.md for details):
+    git config core.hooksPath <path-to-my-settings>/claude/git-hooks
+
+Bypass once (git built-in):   git commit --no-verify
+Allow one line:               append the comment  # pragma: allowlist secret
+"""
+
+import re
+import subprocess
+import sys
+
+# High-signal secret formats: (human-readable name, compiled regex).
+SECRET_RULES = [
+    ("Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
+    ("OpenAI API key", re.compile(r"\bsk-[A-Za-z0-9]{32,}\b")),
+    ("AWS access key id", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36}\b")),
+    ("GitHub fine-grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("Private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    (
+        "Generic secret assignment",
+        re.compile(
+            r"(?i)\b(api[_-]?key|secret|token|password|passwd|access[_-]?key)\b"
+            r"\s*[:=]\s*['\"][^'\"]{8,}['\"]"
+        ),
+    ),
+]
+
+# File paths that should never be committed.
+SENSITIVE_PATH = re.compile(
+    r"(^|/)(\.env(\.[^/]+)?|\.netrc|\.git-credentials|\.credentials\.json"
+    r"|id_rsa|id_dsa|id_ecdsa|id_ed25519)$"
+    r"|\.(pem|key|p12|pfx|keystore)$"
+    r"|(^|/)\.(ssh|aws|gnupg)/",
+    re.IGNORECASE,
+)
+
+ALLOW_MARK = "pragma: allowlist secret"
+
+
+def _git(args):
+    return subprocess.run(
+        ["git"] + args, capture_output=True, text=True, check=False
+    ).stdout
+
+
+def staged_files():
+    """Names of files added or modified in the staged set."""
+    out = _git(["diff", "--cached", "--name-only", "--diff-filter=AM", "-z"])
+    return [f for f in out.split("\0") if f]
+
+
+def added_lines():
+    """Yield (path, lineno, text) for each line added in the staged diff."""
+    diff = _git(
+        ["diff", "--cached", "--unified=0", "--no-color", "--diff-filter=AM"]
+    )
+    path = None
+    new_ln = 0
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            path = line[6:]
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            new_ln = int(m.group(1)) if m else 0
+        elif line.startswith("+") and not line.startswith("+++"):
+            yield path, new_ln, line[1:]
+            new_ln += 1
+
+
+def preview(match: str) -> str:
+    """Masked snippet so findings are actionable without printing the secret."""
+    match = match.strip()
+    if len(match) <= 8:
+        return "***"
+    return match[:4] + "***" + match[-2:]
+
+
+def main() -> int:
+    findings = []
+
+    for path in staged_files():
+        if SENSITIVE_PATH.search(path):
+            findings.append(f"  {path}: sensitive file must not be committed")
+
+    for path, ln, text in added_lines():
+        if ALLOW_MARK in text:
+            continue
+        for name, rx in SECRET_RULES:
+            m = rx.search(text)
+            if m:
+                findings.append(f"  {path}:{ln}: {name} ({preview(m.group(0))})")
+                break
+
+    if findings:
+        sys.stderr.write(
+            "pre-commit: potential secrets detected -- commit aborted:\n"
+            + "\n".join(findings)
+            + "\n\nIf this is a false positive, append '# pragma: allowlist "
+            "secret' to the line, or bypass once with 'git commit --no-verify'.\n"
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

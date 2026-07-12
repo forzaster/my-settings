@@ -1,123 +1,231 @@
-# claude
+# claude — Claude Code セキュリティ設定
 
-Recommended security hardening for Claude Code's `~/.claude` directory. The
-goal is to keep API keys and other secrets from leaking into a conversation,
-a commit, or an external service.
+Claude Code の設定ディレクトリ（`~/.claude`）や作業対象リポジトリを安全に保つための
+設定一式です。目的は、**API キーなどの秘密情報が会話・コミット・外部送信を通じて
+漏れるのを防ぐ**こと。単一の対策に頼らず、信頼度の異なる層を重ねる
+「多層防御（defense in depth）」の構成になっています。
 
-## Threat model
+## 脅威モデル
 
-Claude Code can read files and run shell commands on your behalf. Two things
-can go wrong:
+Claude Code はユーザーの代わりにファイルを読み、シェルコマンドを実行できます。
+主なリスクは2つ:
 
-1. A file with secrets (`.env`, a private key, `~/.claude/.credentials.json`)
-   ends up in the conversation and is echoed back or sent somewhere.
-2. A version-controlled dotfiles repo accidentally commits credentials or
-   per-machine state.
+1. 秘密を含むファイル（`.env`、秘密鍵、`~/.claude/.credentials.json` など）が
+   会話に取り込まれ、表示されたり外部に送られたりする。
+2. バージョン管理されている dotfiles リポジトリに、認証情報やマシン固有の
+   状態を誤ってコミットしてしまう。
 
-No single control fully prevents this, so the setup below is **defence in
-depth** — layered so that if one layer fails, another still holds.
+これを「**入口（読み取り）**」「**出口（送信）**」「**コミット**」の3面で防ぎます。
 
-## Defence layers (most reliable first)
+## 防御レイヤー（信頼度が高い順）
 
-| # | Layer | File | Notes |
-|---|-------|------|-------|
-| 1 | OS permissions | `setup.sh` | `chmod 700 ~/.claude`, `600` on credential files. The one control that does not depend on Claude Code behaving correctly. |
-| 2 | PreToolUse hook | `hooks/protect_sensitive_files.py` | Inspects every Read/Edit/Write **and Bash** call, denies access to sensitive paths, and guards the exit too (denies secret/env dumps, asks before outbound uploads). The only layer that also catches `cat .env`. |
-| 3 | `permissions.deny` | `settings.json` | Declarative deny rules. Useful but only guards the `Read` tool, and has had bugs — treat as a backstop, not the primary defence. |
-| 4 | Prompt rules | `security-guidelines.md` | A "never do this" list for `~/.claude/CLAUDE.md`. Advisory, but sets expectations every session. |
-| 5 | `.gitignore` | `gitignore.sample` | Keeps credentials and state out of a dotfiles repo. |
-| 6 | Auditing | `audit.sh` | Greps for secrets already sitting on disk. |
+| # | レイヤー | ファイル | 説明 |
+|---|----------|----------|------|
+| 1 | OS パーミッション | `setup.sh` | `chmod 700 ~/.claude`、認証ファイルを `600`。Claude Code の挙動に依存しない唯一の層。 |
+| 2 | PreToolUse フック | `hooks/protect_sensitive_files.py` | Read/Edit/Write **と Bash** の全呼び出しを検査。秘密パスへのアクセスを拒否し、出口（秘密ダンプの拒否・送信の確認）も守る。`cat .env` を止められる唯一の層。 |
+| 3 | `permissions.deny` | `settings.json` / `settings.project.json` | 宣言的な拒否ルール。ただし `Read` ツールしか守らず、バージョンによって不具合もあるため補助扱い。 |
+| 4 | プロンプトのルール | `security-guidelines.md` | `CLAUDE.md` に貼る「絶対にやってはいけないこと」一覧。強制力はないが毎セッションの前提を作る。 |
+| 5 | `.gitignore` | `gitignore.sample` | 認証情報や状態を dotfiles リポジトリから除外。 |
+| 6 | コミット前スキャン | `git-hooks/pre-commit` | 秘密を含むコミットを物理的に止める（自前・依存なし）。 |
+| 7 | 監査 | `audit.sh` | ディスク上に既にある秘密を grep で洗い出す。 |
 
-Why the hook matters most among the software controls: `permissions.deny`
-only applies to the `Read` tool, so a shell command like `cat ~/.env` bypasses
-it entirely. The PreToolUse hook inspects Bash commands too, and blocks the
-call before it runs. Permission rules are evaluated **deny → ask → allow**,
-first match wins, so a deny always beats a broader allow.
+## ファイル一覧
 
-## Files
+| ファイル | 説明 |
+|----------|------|
+| `hooks/protect_sensitive_files.py` | PreToolUse フック。`.env`・`*.pem`・`*.key`・`.ssh/`・`.aws/`・`secrets/`・認証情報などへのアクセスを拒否。Bash のインライン参照や出口（送信）も検査。エラー時は fail-open（セッションを壊さない）。 |
+| `settings.json` | **ホーム用**サンプル（`~/.claude/settings.json`）。フック登録＋`permissions.deny`。フックのパスは `$HOME` 基準。 |
+| `settings.project.json` | **プロジェクト用**サンプル（`<repo>/.claude/settings.json`）。フックのパスは `$CLAUDE_PROJECT_DIR` 基準。 |
+| `security-guidelines.md` | `CLAUDE.md` に追記する禁止事項リスト。 |
+| `gitignore.sample` | `~/.claude` をバージョン管理する際の推奨 `.gitignore`。 |
+| `setup.sh` | OS パーミッション適用＋フック導入。既存の `settings.json` は上書きしない。 |
+| `audit.sh` | ディレクトリ（既定 `~/.claude`）を秘密文字列でスキャン。 |
+| `git-hooks/pre-commit` | 自前の秘密スキャナ。ステージ済み差分と追加ファイル名を検査し、秘密があればコミットを中止。 |
 
-| File | Description |
-|------|-------------|
-| `hooks/protect_sensitive_files.py` | PreToolUse hook. Reads the tool payload from stdin and denies access to `.env`, `*.pem`, `*.key`, `.ssh/`, `.aws/`, `secrets/`, credential stores, etc. Fails open on error so it can never brick a session. |
-| `settings.json` | Sample `~/.claude/settings.json` that registers the hook and adds `permissions.deny` rules. |
-| `security-guidelines.md` | A forbidden-actions list to append to `~/.claude/CLAUDE.md`. |
-| `gitignore.sample` | Recommended `.gitignore` entries for a version-controlled `~/.claude`. |
-| `setup.sh` | Applies OS permissions and installs the hook. Never overwrites an existing `settings.json`. |
-| `audit.sh` | Scans a directory (default `~/.claude`) for likely secrets. |
+---
 
-## Install
+# 導入方法
+
+用途に応じて **A（ホーム）** か **B（プロジェクト）** を選びます。両方併用も可能で、
+その場合はプロジェクト設定がホーム設定に上書き・追加されます。
+**C（pre-commit）** は git の話なので A/B とは独立に、リポジトリごとに設定します。
+
+設定の優先順位（強い順）:
+`managed > コマンドライン引数 > プロジェクト(.claude/settings.json / .local) > ユーザー(~/.claude/settings.json)`
+
+## A. ホームディレクトリに入れる（全プロジェクト共通）
+
+すべての作業に一括で効かせたいとき。
 
 ```bash
-# From this repository root:
+# リポジトリのルートから:
 ./claude/setup.sh
+```
 
-# Then add the prompt rules and scan for existing secrets:
-cat claude/security-guidelines.md   # copy the block into ~/.claude/CLAUDE.md
+`setup.sh` が行うこと:
+
+1. `chmod 700 ~/.claude`、`~/.claude/.credentials.json` と `~/.claude.json` を `600`。
+2. `hooks/protect_sensitive_files.py` を `~/.claude/hooks/` に配置。
+3. `~/.claude/settings.json` が無ければサンプルを配置。**既にあれば上書きせず**、
+   `permissions.deny` と `hooks.PreToolUse` を手動マージするよう案内。
+
+手動で入れる場合:
+
+```bash
+mkdir -p ~/.claude/hooks
+cp claude/hooks/protect_sensitive_files.py ~/.claude/hooks/
+chmod 700 ~/.claude/hooks/protect_sensitive_files.py
+cp claude/settings.json ~/.claude/settings.json   # 既存があればマージ
+```
+
+続いてプロンプトのルールを追記し、既存の秘密をスキャン:
+
+```bash
+cat claude/security-guidelines.md >> ~/.claude/CLAUDE.md   # 中のコードブロックを追記
 ./claude/audit.sh
 ```
 
-`setup.sh` is safe to run more than once. If you already have a
-`~/.claude/settings.json`, it will not touch it — merge the `permissions.deny`
-and `hooks.PreToolUse` entries from `settings.json` by hand.
+ホーム用の `settings.json` では、フックを `$HOME` の絶対パスで呼びます:
 
-## Verifying the hook
+```json
+"command": "python3 \"$HOME/.claude/hooks/protect_sensitive_files.py\""
+```
 
-After installing, confirm the hook blocks a sensitive read:
+## B. プロジェクトに入れる（そのリポジトリだけ）
+
+特定のプロジェクトにだけ効かせたいとき。チームで共有するなら `.claude/settings.json`
+（コミットする）、自分だけなら `.claude/settings.local.json`（gitignore 推奨）を使います。
+
+```bash
+# 対象プロジェクトのルートで:
+mkdir -p .claude/hooks
+cp /path/to/my-settings/claude/hooks/protect_sensitive_files.py .claude/hooks/
+cp /path/to/my-settings/claude/settings.project.json .claude/settings.json
+# 自分専用にしたい場合は settings.local.json にして .gitignore に追加
+```
+
+プロジェクト用の `settings.project.json` では、フックを `$CLAUDE_PROJECT_DIR` 基準で
+呼びます（Claude Code がプロジェクトルートを指す環境変数を渡します）:
+
+```json
+"command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/protect_sensitive_files.py\""
+```
+
+プロジェクト単位の禁止事項は、そのリポジトリの `./CLAUDE.md` に
+`security-guidelines.md` の内容を追記します。
+
+> メモ: 共有設定（`.claude/settings.json`）に置くと、リポジトリを clone した全員に
+> 適用されます。個人的な上書きは `.claude/settings.local.json` に置き、`.gitignore`
+> に入れてください（`gitignore.sample` 参照）。
+
+## C. pre-commit 秘密スキャナ（git フック）
+
+秘密を含むコミットを物理的に止めます。`.git/hooks` はバージョン管理されないため、
+`core.hooksPath` でこのリポジトリ内のフックディレクトリを指すのが手軽です。
+
+**そのリポジトリだけで有効化:**
+
+```bash
+# 対象リポジトリ内で（my-settings への絶対パスを指定）
+git config core.hooksPath /path/to/my-settings/claude/git-hooks
+```
+
+**全リポジトリで既定にする（新規 clone/init に自動適用）:**
+
+```bash
+git config --global init.templateDir /path/to/my-settings/claude
+# 既存リポジトリには core.hooksPath を個別設定するか、フックをコピー
+```
+
+**プロジェクトに同梱して配布したい場合:** `claude/git-hooks/pre-commit` を
+リポジトリ内（例 `.githooks/pre-commit`）にコピーして commit し、各自に
+`git config core.hooksPath .githooks` を実行してもらいます。
+
+動作と回避:
+
+- ステージ済み差分の**追加行**と、**追加されるファイル名**だけを検査します（既存分は対象外）。
+- 検知対象: Anthropic/OpenAI/AWS/GitHub/Google/Slack のトークン形式、秘密鍵ブロック、
+  `api_key = "..."` 等の代入、`.env`/`*.pem`/`*.key` 等の秘密ファイルのコミット。
+- 誤検知はその行に `# pragma: allowlist secret` を付けて除外。
+- 緊急回避は git 標準の `git commit --no-verify`。
+
+> 重要: pre-commit は `--no-verify` でバイパスできるため、本当の強制にはサーバ側の
+> 対策（**GitHub Secret Scanning / Push Protection** や CI の gitleaks 等）と
+> 併用してください。ローカル（早期検知）＋サーバ（強制）の二段構えが定石です。
+
+---
+
+# フックの動作範囲
+
+## 出口（送信）ガード
+
+読み取りを塞ぐだけでは不十分で、読めてしまった秘密を「送らせない」対策も必要です。
+フックは Bash コマンドについて次を検査します:
+
+- **拒否（deny）** — あからさまな秘密ダンプ: `env` / `printenv`（環境変数の一括出力）、
+  `export -p`、`echo $API_KEY` / `printf "%s" "$TOKEN"`。
+- **確認（ask）** — データを外へ送り得るもの: `curl --data` / `-F` / `-T` / `-X POST`、
+  `wget --post-file`、`nc`、`scp`/`sftp`、リモート宛 `rsync`。人間が確認してから実行。
+
+日常操作はそのまま通します: `curl URL` の GET・`-o` ダウンロード、`wget file`、
+`env FOO=bar cmd`、`/usr/bin/env python`、`echo $HOME`、`printenv PATH`、
+ローカルの `rsync` など。
+
+## フックにできないこと
+
+フックが見えるのはツールのペイロード（Bash では**コマンド文字列**）だけで、
+プログラムが実行時に何を読むかまでは分かりません:
+
+- 止められる: `cat ~/.env`、`python -c "print(open('.env').read())"`
+  （コマンド行に秘密パスが現れる。クォート内のインライン参照も検出）。
+- **止められない**: `uv run leak.py` や `python script.py` のように、ファイル名が
+  スクリプト内にあり実行時に読まれる場合。コマンド行に現れないため原理的に不可。
+  ここは OS パーミッションとサンドボックスで担保します。
+
+## ホームディレクトリと `~` の話
+
+`permissions.deny` の glob はプロジェクトディレクトリ基準で評価されるため、
+`**/.ssh/**` だけでは `~/.ssh/id_rsa` のような絶対パスを確実にはカバーできません。
+2つで対処しています:
+
+- **フック**が `~` を展開し、`.ssh/` などのパス断片を深さに関係なくマッチさせるため、
+  `~/.ssh/…`・`~/.aws/…`・`~/.env` はブロックされます（信頼すべき層）。
+- `settings.json` にも保険として `~/` 起点の明示ルール（`Read(~/.ssh/**)` など）を追加。
+
+---
+
+# 検証方法
+
+フックが秘密の読み取りを拒否することを確認:
 
 ```bash
 echo '{"tool_name":"Read","tool_input":{"file_path":"/home/me/.env"}}' \
   | python3 ~/.claude/hooks/protect_sensitive_files.py
-# -> prints a JSON deny decision
+# -> deny の JSON を出力
 
 echo '{"tool_name":"Read","tool_input":{"file_path":"/home/me/notes.md"}}' \
   | python3 ~/.claude/hooks/protect_sensitive_files.py
-# -> prints nothing, exit 0 (allowed)
+# -> 何も出力せず exit 0（許可）
 ```
 
-## Home directory and the `~` question
+pre-commit スキャナの確認（使い捨てリポジトリで）:
 
-`permissions.deny` globs are evaluated relative to the project directory, so
-`**/.ssh/**` is not a dependable way to cover an absolute home path like
-`~/.ssh/id_rsa`. Two things close that gap:
+```bash
+git init /tmp/pctest && cd /tmp/pctest
+git config core.hooksPath /path/to/my-settings/claude/git-hooks
+printf 'k = "AKIAIOSFODNN7EXAMPLE"\n' > bad.py && git add bad.py
+git commit -m test   # -> 秘密を検知してコミット中止
+```
 
-- The **hook** expands `~` and matches secret path fragments at any depth, so
-  home-directory files (`~/.ssh/…`, `~/.aws/…`, `~/.env`) are blocked
-  regardless of glob semantics. This is the layer to trust.
-- `settings.json` also carries explicit `~/`-anchored deny rules
-  (`Read(~/.ssh/**)`, `Read(~/.aws/**)`, …) as a backstop.
+---
 
-## Outbound guard (the "exit")
+# 注意点・限界
 
-Blocking reads is only half the job — a secret that has been read can still be
-sent out. The hook also inspects Bash commands for data leaving the machine:
-
-- **Denied** — outright secret dumps: `env` / `printenv` (whole-environment
-  dumps), `export -p`, and `echo $API_KEY` / `printf "%s" "$TOKEN"`.
-- **Asked** — commands that can upload data, so a human confirms first:
-  `curl --data` / `-F` / `-T` / `-X POST`, `wget --post-file`, `nc`,
-  `scp`/`sftp`, and `rsync` to a remote host.
-
-Everyday commands are intentionally left alone: `curl URL` GETs and `-o`
-downloads, `wget file`, `env FOO=bar cmd`, `/usr/bin/env python`, `echo $HOME`,
-`printenv PATH`, and local `rsync` all pass without a prompt.
-
-## What the hook cannot do
-
-A hook only sees the tool payload — for Bash, the command *string*. It cannot
-inspect what a program does at runtime:
-
-- Blocked: `cat ~/.env`, `python -c "print(open('.env').read())"` — the secret
-  path appears on the command line (inline references in quotes are covered).
-- **Not** blocked: `uv run leak.py` or `python script.py` where the filename
-  lives inside the script. No command-line hook can see that. Rely on OS
-  permissions and sandboxing for untrusted code.
-
-## Caveats
-
-- The hook and deny rules are pattern-based. They cover common secret files
-  but are not exhaustive — keep secrets out of unusual locations too.
-- `permissions.deny` behaviour has varied across Claude Code versions. Do not
-  rely on it alone; the hook and OS permissions are the dependable layers.
-- Optionally add `"Bash(curl:*)"` (and `wget`) to `permissions.deny` if you
-  want to block outbound network commands entirely. It is left out of the
-  sample because it is disruptive for everyday use.
+- フックと deny ルールはパターンベースです。よくある秘密ファイルは網羅しますが
+  完全ではありません。秘密を珍しい場所に置かないことも重要です。
+- `permissions.deny` の挙動はバージョンで揺れます。単体で頼らず、フックと OS
+  パーミッションを主軸にしてください。
+- pre-commit スキャナは高シグネチャなトークン形式中心で、取りこぼし（false
+  negative）はあり得ます。CI やサーバ側スキャンと併用してください。
+- 送信系を全面的に遮断したい場合は、`permissions.deny` に `"Bash(curl:*)"`
+  （や `wget`）を追加できます。日常操作の妨げになるためサンプルには含めていません。
